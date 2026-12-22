@@ -3,7 +3,7 @@ import asyncio, json, os, httpx
 from TikTokLive import TikTokLiveClient
 from TikTokLive.events import EnvelopeEvent, RoomUserSeqEvent, ConnectEvent
 
-BOT=os.environ["TELEGRAM_BOT_TOKEN"]; CHAT=os.getenv("TELEGRAM_CHAT_ID","")
+BOT=os.environ["TELEGRAM_BOT_TOKEN"]; CHAT=os.environ["TELEGRAM_CHAT_ID"]
 MIN_COINS=int(os.getenv("MIN_COINS","100")); MAX_VIEWERS=int(os.getenv("MAX_VIEWERS","1000"))
 viewers={}
 async def send(text):
