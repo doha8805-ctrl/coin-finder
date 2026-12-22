@@ -25,6 +25,7 @@ if not CHAT:
 connected = set()
 boxes = 0
 qualified = 0
+fast_qualified = 0
 skipped = 0
 alerted_envelopes = {}
 started = time.time()
@@ -495,7 +496,7 @@ def worth_it(amount, people, viewers, unpack_at, display, now):
     # Fail closed if a required field is missing or the viewer count is stale.
     if display != "NEW":
         return False, "not_new", None
-    if not all(isinstance(x, int) and x > 0 for x in (amount, people, viewers, unpack_at)):
+    if not all(isinstance(x, int) and not isinstance(x, bool) and x > 0 for x in (amount, people, viewers, unpack_at)):
         return False, "missing_required_field", None
     # The observed unpack_at is a Unix timestamp in seconds.
     remaining = int(unpack_at - now)
@@ -510,6 +511,21 @@ def worth_it(amount, people, viewers, unpack_at, display, now):
     return True, "passed", remaining
 
 
+def classify_box(amount, people, viewers, unpack_at, display, now):
+    """Return one alert tier, with the original rules taking priority.
+
+    Short countdowns qualify only when the box meets the stricter fast rules.
+    No notification is sent for missing fields, ended boxes or small boxes.
+    """
+    passed, reason, remaining = worth_it(amount, people, viewers, unpack_at, display, now)
+    if passed:
+        return "WORTH_IT", "passed", remaining
+    if (reason == "countdown_below_45" and remaining is not None and remaining >= 25
+            and amount >= 500 and amount * 4 >= viewers * 3 and viewers <= people * 5):
+        return "FAST_WORTH_IT", "passed_fast", remaining
+    return None, reason, remaining
+
+
 def lease_for(username, explore):
     row = stats[username]
     minutes = 60 if row["worth"] or row["big"] else (20 if explore else 35)
@@ -521,7 +537,7 @@ def lease_for(username, explore):
 
 
 async def watch(username, country, pairs=None, explore=False):
-    global boxes, qualified, skipped, sign_pause_until
+    global boxes, qualified, fast_qualified, skipped, sign_pause_until
     live_started = None
     retry = OFFLINE_COOLDOWN
     client = TikTokLiveClient(unique_id=username)
@@ -574,7 +590,7 @@ async def watch(username, country, pairs=None, explore=False):
 
     @client.on(EnvelopeEvent)
     async def on_box(event):
-        global boxes, qualified, skipped
+        global boxes, qualified, fast_qualified, skipped
         if stop_event.is_set():
             return
         boxes += 1
@@ -592,13 +608,13 @@ async def watch(username, country, pairs=None, explore=False):
             print("BOX_SKIPPED", username, "super_fan_box", flush=True)
             return
         now = time.time()
-        passed, reason, remaining = worth_it(amount, people, current_viewers, unpack_at, display, now)
+        tier, reason, remaining = classify_box(amount, people, current_viewers, unpack_at, display, now)
         envelope_id = getattr(data, "envelope_id", None)
         key = (username, str(envelope_id)) if envelope_id else (username, amount, people, unpack_at)
-        learned = display == "NEW" and learn_box(username, key, amount, unpack_at, passed, now)
+        learned = display == "NEW" and learn_box(username, key, amount, unpack_at, bool(tier), now)
         if learned:
             print("LEARNED", username, "score", round(score(username), 2), flush=True)
-        if not passed:
+        if tier is None:
             skipped += 1
             print("BOX_SKIPPED", username, reason, flush=True)
             if learned:
@@ -622,15 +638,18 @@ async def watch(username, country, pairs=None, explore=False):
             skipped += 1
             print("BOX_SKIPPED", username, "storage_unavailable", flush=True)
             return
-        remaining = int(unpack_at - time.time())
-        if remaining < 45:
+        # Recheck after persistence: a fast box can expire while Redis is saving.
+        # A regular box may switch to fast only if it meets every fast criterion.
+        fresh_viewers = current_viewers if time.monotonic() - viewer_time <= 120 else None
+        tier, reason, remaining = classify_box(amount, people, fresh_viewers, unpack_at, display, time.time())
+        if tier is None:
             skipped += 1
-            print("BOX_SKIPPED", username, "countdown_below_45_after_save", flush=True)
+            print("BOX_SKIPPED", username, reason + "_after_save", flush=True)
             return
-        qualified += 1
-        print("WORTH_IT", username, "seconds", remaining, flush=True)
+        print(tier, username, "seconds", remaining, flush=True)
+        heading = "⚡ FAST WORTH IT" if tier == "FAST_WORTH_IT" else "WORTH IT"
         sent = await send(
-            f"WORTH IT — Treasure Box\n@{username}\n"
+            f"{heading} — Treasure Box\n@{username}\n"
             f"Reported box amount: {amount}\n"
             f"Viewers: {current_viewers}\n"
             f"Reported winner slots: {people}\n"
@@ -639,7 +658,11 @@ async def watch(username, country, pairs=None, explore=False):
             f"Open LIVE to confirm reward and eligibility.\n"
             f"https://www.tiktok.com/@{username}/live"
         )
-        if not sent:
+        if sent:
+            qualified += 1
+            fast_qualified += int(tier == "FAST_WORTH_IT")
+            print("ALERT_SENT", tier, username, "amount", amount, "seconds_at_send", remaining, flush=True)
+        else:
             alerted_envelopes.pop(key, None)
             await save_state("box")
 
@@ -739,7 +762,7 @@ async def heartbeat():
         print("RANKING", ranking_report().replace("\n", " | "), flush=True)
         await send(
             f"Coin Finder alive\nConnected lives: {len(connected)}\n"
-            f"Envelope events: {boxes}\nQualified: {qualified}\nSkipped: {skipped}\nDiscovered candidates: {len(discovered)}\nStorage: {'connected' if storage_ready else 'waiting'}\nUptime: {int((time.time() - started) // 60)} min\n\nTop learning ranks:\n{ranking_report()}"
+            f"Envelope events: {boxes}\nAlerts sent: {qualified} (fast: {fast_qualified})\nSkipped: {skipped}\nDiscovered candidates: {len(discovered)}\nStorage: {'connected' if storage_ready else 'waiting'}\nUptime: {int((time.time() - started) // 60)} min\n\nTop learning ranks:\n{ranking_report()}"
         )
 
 
@@ -771,7 +794,7 @@ async def main():
                 # Stay visible in Render without signing rooms or overwriting history.
                 await stop_event.wait()
                 return
-            await send(f"Coin Finder V6 started\nMonitoring {len(pairs)} streamers\nSMART LEARNING MODE: 6 ranked + 4 exploration slots\nPublic cohost discovery active\nWORTH IT filtering active\nPersistent storage: connected")
+            await send(f"Coin Finder V7 started\nMonitoring {len(pairs)} streamers\nSMART LEARNING MODE: 6 ranked + 4 exploration slots\nPublic cohost discovery active\nWORTH IT + FAST WORTH IT filtering active\nPersistent storage: connected")
             tasks = [asyncio.create_task(storage_checkpoint()), asyncio.create_task(heartbeat()),
                      *[asyncio.create_task(worker(pairs, slot)) for slot in range(WORKERS)]]
             await stop_event.wait()
