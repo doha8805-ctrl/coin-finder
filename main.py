@@ -39,6 +39,9 @@ DISCOVERY_TTL = 48 * 3600
 DISCOVERY_GROUP = "Discovered cohost - box unverified"
 OFFLINE_COOLDOWN = 30 * 60
 LIVE_COOLDOWN = 10 * 60
+PRIORITY_ROTATION_COOLDOWN = 120
+LEASE_RECHECK_SECONDS = 15
+MIN_PREEMPT_SECONDS = 120
 ROOM_BUDGET = 85
 SIGN_ATTEMPT_BUDGET = 300
 STATE_PATH = Path(os.getenv("COIN_FINDER_STATS_PATH", "/tmp/coin_finder_learning.json"))
@@ -61,6 +64,7 @@ active_live_started = {}
 seed_order = {}
 seed_bonus = {}
 busy = set()
+ranked_active = set()
 next_check = {}
 learned_envelopes = {}
 budget = {"day": "", "rooms": [], "attempts": 0}
@@ -536,6 +540,58 @@ def lease_for(username, explore):
     return minutes * 60
 
 
+def recent_big_box(username, now=None):
+    row = stats[username]
+    now = time.time() if now is None else now
+    return bool((row["big"] or row["worth"]) and row["last_box"] and
+                0 <= now - row["last_box"] <= 6 * 3600)
+
+
+def signing_headroom():
+    return budget["day"] != day_key() or (budget["attempts"] < 150 and len(budget["rooms"]) < 55)
+
+
+def should_yield_ranked(username, pairs, explore, elapsed, now=None):
+    # Only one low-value ranked connection may voluntarily rotate for a proven
+    # high-value candidate. Exploration slots and good rooms are never preempted.
+    if (explore or pairs is None or elapsed < MIN_PREEMPT_SECONDS or
+            not storage_ready or time.time() < sign_pause_until or not signing_headroom() or
+            len(ranked_active) < WORKERS - EXPLORE_WORKERS or
+            username not in ranked_active or recent_big_box(username, now)):
+        return False
+    now = time.time() if now is None else now
+    lowest = min(ranked_active, key=lambda name: (score(name, now), seed_order[name], name))
+    if lowest != username:
+        return False
+    current_score = score(username, now)
+    return any(name not in busy and next_check.get(name, 0) <= now
+               and recent_big_box(name, now) and score(name, now) >= current_score + 20
+               for name, _ in pairs)
+
+
+async def wait_live_lease(socket_task, username, pairs, explore):
+    # Recompute the lease while connected: a discovery room can prove its
+    # value after its websocket has already been open for several minutes.
+    begin = time.monotonic()
+    previous_lease = lease_for(username, explore)
+    while True:
+        if socket_task.done():
+            socket_task.result()
+            return "ended"
+        elapsed = time.monotonic() - begin
+        lease = lease_for(username, explore)
+        if lease > previous_lease:
+            print("LEASE_EXTENDED", username, "minutes", lease // 60, flush=True)
+        previous_lease = lease
+        if elapsed >= lease:
+            print("ROTATE", username, flush=True)
+            return "rotated"
+        if should_yield_ranked(username, pairs, explore, elapsed):
+            print("PRIORITY_YIELD", username, flush=True)
+            return "yielded"
+        await asyncio.wait({socket_task}, timeout=min(LEASE_RECHECK_SECONDS, lease - elapsed))
+
+
 async def watch(username, country, pairs=None, explore=False):
     global boxes, qualified, fast_qualified, skipped, sign_pause_until
     live_started = None
@@ -685,11 +741,9 @@ async def watch(username, country, pairs=None, explore=False):
             return retry
         # The library still performs its normal live check when connecting.
         socket_task = await asyncio.wait_for(client.start(room_id=int(room_id)), timeout=45)
-        done, _ = await asyncio.wait({socket_task}, timeout=lease_for(username, explore))
-        if socket_task in done:
-            socket_task.result()
-        else:
-            print("ROTATE", username, flush=True)
+        outcome = await wait_live_lease(socket_task, username, pairs, explore)
+        if outcome == "rotated" and live_started is not None and recent_big_box(username) and signing_headroom():
+            retry = PRIORITY_ROTATION_COOLDOWN
     except asyncio.TimeoutError:
         print("CONNECT_TIMEOUT", username, flush=True)
         retry = max(retry, 45 * 60)
@@ -742,6 +796,8 @@ async def worker(pairs, slot):
             await asyncio.sleep(10)
             continue
         username, group = pair
+        if not explore:
+            ranked_active.add(username)
         retry = OFFLINE_COOLDOWN
         print("WATCH_PICK", "explore" if explore else "ranked", username,
               "score", round(score(username), 2), flush=True)
@@ -751,6 +807,7 @@ async def worker(pairs, slot):
             print("WORKER_ERROR", username, type(exc).__name__, flush=True)
         finally:
             busy.discard(username)
+            ranked_active.discard(username)
             if not stop_event.is_set():
                 next_check[username] = time.time() + retry
         await asyncio.sleep(10)
@@ -794,7 +851,7 @@ async def main():
                 # Stay visible in Render without signing rooms or overwriting history.
                 await stop_event.wait()
                 return
-            await send(f"Coin Finder V7 started\nMonitoring {len(pairs)} streamers\nSMART LEARNING MODE: 6 ranked + 4 exploration slots\nPublic cohost discovery active\nWORTH IT + FAST WORTH IT filtering active\nPersistent storage: connected")
+            await send(f"Coin Finder V8 started\nMonitoring {len(pairs)} streamers\nSMART LEARNING MODE: 6 ranked + 4 exploration slots\nPublic cohost discovery active\nAdaptive live leases active\nWORTH IT + FAST WORTH IT filtering active\nPersistent storage: connected")
             tasks = [asyncio.create_task(storage_checkpoint()), asyncio.create_task(heartbeat()),
                      *[asyncio.create_task(worker(pairs, slot)) for slot in range(WORKERS)]]
             await stop_event.wait()
