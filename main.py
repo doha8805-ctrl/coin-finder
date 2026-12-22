@@ -18,6 +18,9 @@ if not CHAT:
 
 connected = set()
 boxes = 0
+qualified = 0
+skipped = 0
+alerted_envelopes = {}
 started = time.time()
 SEM = asyncio.Semaphore(10)
 
@@ -47,8 +50,10 @@ async def send(text):
                 json={"chat_id": CHAT, "text": text, "disable_web_page_preview": True},
             )
             print("TELEGRAM", r.status_code, flush=True)
+            return r.status_code == 200
     except Exception as exc:
         print("TELEGRAM_ERROR", type(exc).__name__, flush=True)
+        return False
 
 
 def positive_int(obj, *fields):
@@ -71,8 +76,27 @@ def envelope_details(event):
     )
 
 
+def worth_it(amount, people, viewers, unpack_at, display, now):
+    # Fail closed if a required field is missing or the viewer count is stale.
+    if display != "NEW":
+        return False, "not_new", None
+    if not all(isinstance(x, int) and x > 0 for x in (amount, people, viewers, unpack_at)):
+        return False, "missing_required_field", None
+    # The observed unpack_at is a Unix timestamp in seconds.
+    remaining = int(unpack_at - now)
+    if remaining < 45:
+        return False, "countdown_below_45", remaining
+    if amount < 200:
+        return False, "amount_below_200", remaining
+    if amount * 2 < viewers:
+        return False, "amount_per_viewer_below_0.5", remaining
+    if viewers > people * 15:
+        return False, "too_many_viewers_per_slot", remaining
+    return True, "passed", remaining
+
+
 async def watch(username, country):
-    global boxes
+    global boxes, qualified, skipped
     while True:
         async with SEM:
             client = TikTokLiveClient(unique_id=username)
@@ -113,21 +137,53 @@ async def watch(username, country):
 
             @client.on(EnvelopeEvent)
             async def on_box(event):
-                global boxes
+                global boxes, qualified, skipped
                 boxes += 1
                 amount, people, unpack_at = envelope_details(event)
                 current_viewers = viewers if time.monotonic() - viewer_time <= 120 else None
+                display_value = getattr(event, "display", None)
+                display = getattr(display_value, "name", None) or str(display_value)
                 print("BOX", username, country, "amount", amount, "people", people,
                       "unpack_at", unpack_at, "viewers", current_viewers,
-                      "display", getattr(event, "display", None), flush=True)
-                # Test mode: report only actual received envelope events; no eligibility labels.
-                await send(
-                    f"TREASURE BOX (test)\n@{username} ({country})\n"
-                    f"Reported amount (unverified): {amount if amount is not None else '?'}\n"
-                    f"Viewers: {current_viewers if current_viewers is not None else '?'}\n"
-                    f"Reported people count: {people if people is not None else '?'}\n"
+                      "display", display, flush=True)
+                data = getattr(event, "envelope_info", None) or getattr(event, "treasure_box_data", None)
+                # Super-fan boxes have different eligibility; do not recommend them as public coin boxes.
+                if getattr(data, "business_type", None) == 19 or positive_int(data, "super_fan_count"):
+                    skipped += 1
+                    print("BOX_SKIPPED", username, "super_fan_box", flush=True)
+                    return
+                now = time.time()
+                passed, reason, remaining = worth_it(amount, people, current_viewers, unpack_at, display, now)
+                if not passed:
+                    skipped += 1
+                    print("BOX_SKIPPED", username, reason, flush=True)
+                    return
+
+                # Keep only still-active alert keys; use envelope ID when available.
+                for key, expiry in list(alerted_envelopes.items()):
+                    if expiry <= now:
+                        del alerted_envelopes[key]
+                envelope_id = getattr(data, "envelope_id", None)
+                key = (username, str(envelope_id)) if envelope_id else (username, amount, people, unpack_at)
+                if key in alerted_envelopes:
+                    skipped += 1
+                    print("BOX_SKIPPED", username, "duplicate", flush=True)
+                    return
+                alerted_envelopes[key] = unpack_at
+                qualified += 1
+                print("WORTH_IT", username, "seconds", remaining, flush=True)
+                sent = await send(
+                    f"WORTH IT — Treasure Box\n@{username}\n"
+                    f"Reported box amount: {amount}\n"
+                    f"Viewers: {current_viewers}\n"
+                    f"Reported winner slots: {people}\n"
+                    f"Amount per viewer: {amount / current_viewers:.2f}\n"
+                    f"Time remaining at detection: {remaining}s\n"
+                    f"Open LIVE to confirm reward and eligibility.\n"
                     f"https://www.tiktok.com/@{username}/live"
                 )
+                if not sent:
+                    alerted_envelopes.pop(key, None)
 
             try:
                 # connect awaits the connection task until the stream ends.
@@ -154,7 +210,7 @@ async def heartbeat():
         await asyncio.sleep(1800)
         await send(
             f"Coin Finder alive\nConnected lives: {len(connected)}\n"
-            f"Envelope events: {boxes}\nUptime: {int((time.time() - started) // 60)} min"
+            f"Envelope events: {boxes}\nQualified: {qualified}\nSkipped: {skipped}\nUptime: {int((time.time() - started) // 60)} min"
         )
 
 
@@ -164,7 +220,7 @@ async def main():
     with open("usernames.json") as f:
         data = json.load(f)
     pairs = [(u, c) for c, us in data.items() for u in us]
-    await send(f"Coin Finder V2 started\nMonitoring {len(pairs)} streamers\nTEST MODE: real envelope events")
+    await send(f"Coin Finder V3 started\nMonitoring {len(pairs)} streamers\nWORTH IT MODE: filtered envelope alerts")
 
     async def delayed(i, u, c):
         await asyncio.sleep(i * 10)
