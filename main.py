@@ -7,6 +7,7 @@ import gc
 import math
 import signal
 import uuid
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -14,7 +15,7 @@ from importlib.metadata import version
 
 import httpx
 from TikTokLive import TikTokLiveClient
-from TikTokLive.events import ConnectEvent, DisconnectEvent, EnvelopeEvent, RoomUserSeqEvent, CommentEvent, GiftEvent
+from TikTokLive.events import ConnectEvent, DisconnectEvent, EnvelopeEvent, RoomUserSeqEvent, CommentEvent, GiftEvent, LinkMicMethodEvent
 
 BOT = os.environ["TELEGRAM_BOT_TOKEN"]
 CHAT = os.environ["TELEGRAM_CHAT_ID"].strip()
@@ -27,11 +28,14 @@ qualified = 0
 skipped = 0
 alerted_envelopes = {}
 started = time.time()
-# Seven ranked slots and three discovery slots. Each connection is time-limited
+# Six ranked slots and four discovery slots. Each connection is time-limited
 # so one long livestream cannot monopolize all available slots.
 WORKERS = 10
-EXPLORE_WORKERS = 3
-LEASE_SECONDS = 45 * 60
+EXPLORE_WORKERS = 4
+DISCOVERY_CAP = 20
+DISCOVERY_DAILY_CAP = 12
+DISCOVERY_TTL = 48 * 3600
+DISCOVERY_GROUP = "Discovered cohost - box unverified"
 OFFLINE_COOLDOWN = 30 * 60
 LIVE_COOLDOWN = 10 * 60
 ROOM_BUDGET = 85
@@ -60,6 +64,8 @@ next_check = {}
 learned_envelopes = {}
 budget = {"day": "", "rooms": [], "attempts": 0}
 sign_pause_until = 0.0
+discovered = {}
+discovery_day = {"day": "", "names": []}
 
 
 def fresh_stats():
@@ -129,6 +135,59 @@ def restore_keys(entries):
             and math.isfinite(expiry) and expiry > now}
 
 
+def public_username(value):
+    if not isinstance(value, str):
+        return None
+    name = value.strip().lstrip("@").lower()
+    return name if re.fullmatch(r"[a-z0-9_.]{2,24}", name) and not name.isdigit() else None
+
+
+def add_discovered(pairs, name, seen):
+    discovered[name] = seen
+    stats[name] = archived_stats.pop(name, fresh_stats())
+    seed_order[name] = len(seed_order)
+    seed_bonus[name] = 4
+    pairs.append((name, DISCOVERY_GROUP))
+
+
+def prune_discovered(pairs, now):
+    for name, seen in list(discovered.items()):
+        if now - seen <= DISCOVERY_TTL or name in busy:
+            continue
+        discovered.pop(name)
+        archived_stats[name] = stats.pop(name)
+        seed_order.pop(name, None)
+        seed_bonus.pop(name, None)
+        next_check.pop(name, None)
+        pairs[:] = [(u, g) for u, g in pairs if u != name]
+
+
+def learn_cohosts(pairs, host, event, now=None):
+    # Candidate discovery only from public linked participants, never chat users
+    # or ordinary gifters. A candidate is independently live-checked before signing.
+    now = time.time() if now is None else now
+    if discovery_day["day"] != day_key():
+        discovery_day.update(day=day_key(), names=[])
+    prune_discovered(pairs, now)
+    added = []
+    for user in getattr(event, "linked_users", None) or []:
+        name = public_username(getattr(user, "unique_id", None))
+        if not name or name == host:
+            continue
+        if name in discovered:
+            discovered[name] = now
+            continue
+        if name in stats or name in discovery_day["names"]:
+            continue
+        if len(discovered) >= DISCOVERY_CAP or len(discovery_day["names"]) >= DISCOVERY_DAILY_CAP:
+            break
+        add_discovered(pairs, name, now)
+        discovery_day["names"].append(name)
+        added.append(name)
+        print("SCOUT_DISCOVERED", name, "cohost_of", host, flush=True)
+    return added
+
+
 def load_state(pairs, state):
     global stats, archived_stats, budget, learned_envelopes, alerted_envelopes
     if not isinstance(state, dict) or not isinstance(state.get("stats"), dict):
@@ -149,11 +208,32 @@ def load_state(pairs, state):
                   "attempts": max(0, b["attempts"])}
     learned_envelopes = restore_keys(state.get("learned_envelopes", []))
     alerted_envelopes = restore_keys(state.get("alerted_envelopes", []))
+    discovered.clear()
+    discovery_day.update(day=day_key(), names=[])
+    old_discovery = state.get("discovery_day", {})
+    if isinstance(old_discovery, dict) and old_discovery.get("day") == day_key():
+        old_names = old_discovery.get("names", [])
+        if isinstance(old_names, list):
+            discovery_day["names"] = list(dict.fromkeys(n for n in old_names if isinstance(n, str) and public_username(n) == n))[:DISCOVERY_DAILY_CAP]
+    next_check.clear()
+    now = time.time()
+    old_checks = state.get("next_check", {})
+    if isinstance(old_checks, dict):
+        next_check.update({name: when for name, when in old_checks.items()
+                           if isinstance(when, (int, float)) and math.isfinite(when) and now < when <= now + 86400})
     seed_order.clear()
     seed_bonus.clear()
     for i, (name, group) in enumerate(pairs):
         seed_order[name] = i
-        seed_bonus[name] = 12 if group.startswith("Confirmed") else 6 if group.startswith("Recent") else 3 if group.startswith("Observed") else 0
+        seed_bonus[name] = 5 if group.startswith("Confirmed") else 3 if group.startswith("Recent") else 4 if group.startswith("Scout") else 1 if group.startswith("Observed") else 0
+    old_candidates = state.get("discovered", {})
+    if isinstance(old_candidates, dict):
+        for name, seen in old_candidates.items():
+            if len(discovered) >= DISCOVERY_CAP:
+                break
+            if (public_username(name) == name and name not in stats and
+                    isinstance(seen, (int, float)) and math.isfinite(seen) and 0 <= now - seen <= DISCOVERY_TTL):
+                add_discovered(pairs, name, seen)
 
 
 def snapshot():
@@ -172,6 +252,8 @@ def snapshot():
     return json.dumps({
         "version": 1, "saved_at": now,
         "stats": rows, "budget": budget,
+        "discovered": discovered, "discovery_day": discovery_day,
+        "next_check": {name: when for name, when in next_check.items() if when > now},
         "learned_envelopes": list(learned_envelopes.items()),
         "alerted_envelopes": list(alerted_envelopes.items()),
     }, separators=(",", ":"), allow_nan=False)
@@ -195,7 +277,7 @@ async def save_state(reason="checkpoint"):
                 raise RuntimeError("Unexpected Redis save result")
             storage_ready = True
             now = time.monotonic()
-            if reason in ("startup", "box", "shutdown") or now - last_storage_log >= 300:
+            if reason in ("startup", "box", "shutdown", "discovery") or now - last_storage_log >= 300:
                 print("STORAGE_SAVED", reason, "streamers", len(stats) + len(archived_stats),
                       "learned_boxes", sum(row["boxes"] for row in (*stats.values(), *archived_stats.values())),
                       flush=True)
@@ -298,22 +380,23 @@ def score(username, now=None):
     hours = 1 + row["live_seconds"] / 3600
     recent = 2 ** (-max(0, now - row["last_box"]) / (3 * 86400)) if row["last_box"] else 0
     avg = row["total"] / max(1, row["boxes"])
-    quality = (100 * row["worth"] / hours + 25 * row["big"] / hours
-               + 2 * row["boxes"] / hours + min(row["largest"] / 200, 10) * 2
-               + min(avg / 200, 5))
-    availability = 4 * row["sessions"] / max(1, row["checks"])
+    quality = (120 * row["worth"] / hours + 35 * row["big"] / hours
+               + min(0.5 * row["boxes"] / hours, 3) + min(row["largest"] / 200, 10)
+               + min(avg / 200, 3))
+    availability = 2 * row["sessions"] / max(1, row["checks"])
     return quality * recent + availability + seed_bonus[username] / (1 + row["checks"])
 
 
 def choose_next(pairs, explore, now=None):
     now = time.time() if now is None else now
+    prune_discovered(pairs, now)
     eligible = [(name, group) for name, group in pairs
                 if name not in busy and next_check.get(name, 0) <= now]
     if not eligible:
         return None
     if explore:
         # Oldest/untried first; allow every region a chance, not just top scorers.
-        pair = min(eligible, key=lambda p: (stats[p[0]]["last_checked"], seed_order[p[0]]))
+        pair = min(eligible, key=lambda p: (stats[p[0]]["last_checked"], -seed_bonus[p[0]], seed_order[p[0]]))
     else:
         pair = max(eligible, key=lambda p: (score(p[0], now), -stats[p[0]]["last_checked"], -seed_order[p[0]]))
     busy.add(pair[0])
@@ -427,7 +510,17 @@ def worth_it(amount, people, viewers, unpack_at, display, now):
     return True, "passed", remaining
 
 
-async def watch(username, country):
+def lease_for(username, explore):
+    row = stats[username]
+    minutes = 60 if row["worth"] or row["big"] else (20 if explore else 35)
+    if budget["attempts"] >= 230 or len(budget["rooms"]) >= 75:
+        minutes = max(minutes, 45)
+    elif budget["attempts"] >= 150 or len(budget["rooms"]) >= 55:
+        minutes = max(minutes, 30)
+    return minutes * 60
+
+
+async def watch(username, country, pairs=None, explore=False):
     global boxes, qualified, skipped, sign_pause_until
     live_started = None
     retry = OFFLINE_COOLDOWN
@@ -435,6 +528,7 @@ async def watch(username, country):
     viewers = None
     viewer_time = 0.0
     activity_seen = False
+    socket_task = None
 
     @client.on(ConnectEvent)
     async def on_connect(event):
@@ -460,6 +554,11 @@ async def watch(username, country):
 
     client.add_listener(CommentEvent, activity)
     client.add_listener(GiftEvent, activity)
+
+    @client.on(LinkMicMethodEvent)
+    async def on_cohost(event):
+        if pairs is not None and not stop_event.is_set() and learn_cohosts(pairs, username, event):
+            await save_state("discovery")
 
     @client.on(RoomUserSeqEvent)
     async def on_viewers(event):
@@ -552,7 +651,7 @@ async def watch(username, country):
         try:
             room_id = await client.web.fetch_room_id_from_html(client.unique_id)
         except Exception as exc:
-            if type(exc).__name__ in ("UserOfflineError", "UserNotFoundError"):
+            if type(exc).__name__ in ("UserOfflineError", "UserNotFoundError", "WebcastBlockedError"):
                 raise
             room_id = await client.web.fetch_room_id_from_api(client.unique_id)
         if not room_id or not await client.web.fetch_is_live(room_id=int(room_id)):
@@ -562,12 +661,25 @@ async def watch(username, country):
             print("BUDGET_PAUSED", username, flush=True)
             return retry
         # The library still performs its normal live check when connecting.
-        await asyncio.wait_for(client.connect(room_id=int(room_id)), timeout=LEASE_SECONDS)
+        socket_task = await asyncio.wait_for(client.start(room_id=int(room_id)), timeout=45)
+        done, _ = await asyncio.wait({socket_task}, timeout=lease_for(username, explore))
+        if socket_task in done:
+            socket_task.result()
+        else:
+            print("ROTATE", username, flush=True)
     except asyncio.TimeoutError:
-        print("ROTATE", username, flush=True)
+        print("CONNECT_TIMEOUT", username, flush=True)
+        retry = max(retry, 45 * 60)
     except Exception as exc:
         print("WATCH_ERROR", username, type(exc).__name__, flush=True)
-        if "RateLimit" in type(exc).__name__:
+        label = type(exc).__name__
+        if label == "UserNotFoundError":
+            retry = 24 * 3600
+        elif label == "WebcastBlockedError":
+            retry = 6 * 3600
+        elif label == "JSONDecodeError":
+            retry = 45 * 60
+        if "RateLimit" in label:
             delay = getattr(exc, "retry_after", 3600)
             if not isinstance(delay, (int, float)) or not math.isfinite(delay):
                 delay = 3600
@@ -579,11 +691,15 @@ async def watch(username, country):
         if live_started is not None:
             stats[username]["live_seconds"] += max(0, time.monotonic() - live_started)
         try:
-            await client.disconnect()
+            await asyncio.wait_for(client.disconnect(), timeout=8)
         except Exception as exc:
             print("DISCONNECT_ERROR", username, type(exc).__name__, flush=True)
+        if socket_task is not None:
+            if not socket_task.done():
+                socket_task.cancel()
+            await asyncio.gather(socket_task, return_exceptions=True)
         try:
-            await client.web.close()
+            await asyncio.wait_for(client.web.close(), timeout=5)
         except Exception as exc:
             print("CLEANUP_ERROR", username, type(exc).__name__, flush=True)
         del client
@@ -607,12 +723,13 @@ async def worker(pairs, slot):
         print("WATCH_PICK", "explore" if explore else "ranked", username,
               "score", round(score(username), 2), flush=True)
         try:
-            retry = await watch(username, group)
+            retry = await watch(username, group, pairs, explore)
         except Exception as exc:
             print("WORKER_ERROR", username, type(exc).__name__, flush=True)
         finally:
             busy.discard(username)
-            next_check[username] = time.time() + retry
+            if not stop_event.is_set():
+                next_check[username] = time.time() + retry
         await asyncio.sleep(10)
 
 
@@ -622,7 +739,7 @@ async def heartbeat():
         print("RANKING", ranking_report().replace("\n", " | "), flush=True)
         await send(
             f"Coin Finder alive\nConnected lives: {len(connected)}\n"
-            f"Envelope events: {boxes}\nQualified: {qualified}\nSkipped: {skipped}\nStorage: {'connected' if storage_ready else 'waiting'}\nUptime: {int((time.time() - started) // 60)} min\n\nTop learning ranks:\n{ranking_report()}"
+            f"Envelope events: {boxes}\nQualified: {qualified}\nSkipped: {skipped}\nDiscovered candidates: {len(discovered)}\nStorage: {'connected' if storage_ready else 'waiting'}\nUptime: {int((time.time() - started) // 60)} min\n\nTop learning ranks:\n{ranking_report()}"
         )
 
 
@@ -631,8 +748,8 @@ async def main():
     print("TikTokLive version", version("TikTokLive"), flush=True)
     with open("usernames.json") as f:
         data = json.load(f)
-    priority = [(u, c) for c, us in data.items() if c.startswith(("Confirmed", "Recent", "Observed")) for u in us]
-    groups = [(c, list(us)) for c, us in data.items() if not c.startswith(("Confirmed", "Recent", "Observed"))]
+    priority = [(u, c) for c, us in data.items() if c.startswith(("Confirmed", "Recent", "Observed", "Scout")) for u in us]
+    groups = [(c, list(us)) for c, us in data.items() if not c.startswith(("Confirmed", "Recent", "Observed", "Scout"))]
     pairs = list(priority)
     while any(users for _, users in groups):
         for group, users in groups:
@@ -654,7 +771,7 @@ async def main():
                 # Stay visible in Render without signing rooms or overwriting history.
                 await stop_event.wait()
                 return
-            await send(f"Coin Finder V5 started\nMonitoring {len(pairs)} streamers\nSMART LEARNING MODE: 7 ranked + 3 exploration slots\nWORTH IT filtering active\nPersistent storage: connected")
+            await send(f"Coin Finder V6 started\nMonitoring {len(pairs)} streamers\nSMART LEARNING MODE: 6 ranked + 4 exploration slots\nPublic cohost discovery active\nWORTH IT filtering active\nPersistent storage: connected")
             tasks = [asyncio.create_task(storage_checkpoint()), asyncio.create_task(heartbeat()),
                      *[asyncio.create_task(worker(pairs, slot)) for slot in range(WORKERS)]]
             await stop_event.wait()

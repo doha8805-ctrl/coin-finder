@@ -1,2 +1,2 @@
-TikTokLive
+TikTokLive==7.0.1
 httpx
