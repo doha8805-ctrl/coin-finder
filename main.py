@@ -5,6 +5,8 @@ import threading
 import time
 import gc
 import math
+import signal
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -35,7 +37,22 @@ LIVE_COOLDOWN = 10 * 60
 ROOM_BUDGET = 85
 SIGN_ATTEMPT_BUDGET = 300
 STATE_PATH = Path(os.getenv("COIN_FINDER_STATS_PATH", "/tmp/coin_finder_learning.json"))
+REDIS_URL = os.getenv("UPSTASH_REDIS_REST_URL", "").strip().rstrip("/")
+REDIS_TOKEN = os.getenv("UPSTASH_REDIS_REST_TOKEN", "").strip()
+STATE_KEY = "coin-finder:learning:v1"
+WRITER_KEY = "coin-finder:writer:v1"
+WRITER_ID = uuid.uuid4().hex
+WRITER_TTL = 120
+CHECKPOINT_SECONDS = 30
+storage_client = None
+storage_ready = False
+has_lease = False
+storage_lock = asyncio.Lock()
+stop_event = asyncio.Event()
+last_storage_log = 0.0
 stats = {}
+archived_stats = {}
+active_live_started = {}
 seed_order = {}
 seed_bonus = {}
 busy = set()
@@ -54,42 +71,212 @@ def day_key():
     return datetime.now(timezone.utc).date().isoformat()
 
 
-def save_state():
-    try:
-        STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
-        temp = STATE_PATH.with_suffix(".tmp")
-        temp.write_text(json.dumps({"stats": stats, "budget": budget}), encoding="utf-8")
-        temp.replace(STATE_PATH)
-    except (OSError, ValueError) as exc:
-        print("LEARNING_SAVE_ERROR", type(exc).__name__, flush=True)
+# Protect the persistent snapshot from overlapping Render deployments.
+# Only the current lease holder can write or release the lease.
+ACQUIRE_SCRIPT = """
+local owner = redis.call('GET', KEYS[1])
+if owner and owner ~= ARGV[1] then return {0, ''} end
+redis.call('SET', KEYS[1], ARGV[1], 'EX', ARGV[2])
+return {1, redis.call('GET', KEYS[2]) or ''}
+"""
+SAVE_SCRIPT = """
+if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
+redis.call('SET', KEYS[2], ARGV[3])
+redis.call('EXPIRE', KEYS[1], ARGV[2])
+return 1
+"""
+RELEASE_SCRIPT = """
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+    return redis.call('DEL', KEYS[1])
+end
+return 0
+"""
 
 
-def load_state(pairs):
-    global stats, budget
-    try:
-        state = json.loads(STATE_PATH.read_text(encoding="utf-8"))
-        saved = state.get("stats", {})
-        stats = {}
-        for name, group in pairs:
-            row = fresh_stats()
-            for key, default in row.items():
-                val = saved.get(name, {}).get(key)
-                if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val) and val >= 0:
-                    row[key] = val
-            stats[name] = row
-        b = state.get("budget", {})
-        if b.get("day") == day_key() and isinstance(b.get("rooms"), list) and isinstance(b.get("attempts"), int):
-            budget = {"day": b["day"], "rooms": [str(v) for v in b["rooms"]], "attempts": max(0, b["attempts"])}
-    except (OSError, ValueError, TypeError, AttributeError):
-        stats = {name: fresh_stats() for name, group in pairs}
-        print("LEARNING_NEW_SESSION", flush=True)
+async def redis_call(command):
+    response = await storage_client.post(
+        REDIS_URL, headers={"Authorization": "Bearer " + REDIS_TOKEN},
+        json=command,
+    )
+    response.raise_for_status()
+    body = response.json()
+    if not isinstance(body, dict) or body.get("error") or "result" not in body:
+        raise RuntimeError("Redis command failed")
+    return body["result"]
+
+
+def storage_error_label(exc):
+    if isinstance(exc, httpx.HTTPStatusError):
+        return f"HTTP {exc.response.status_code}"
+    return type(exc).__name__
+
+
+def clean_row(saved):
+    row = fresh_stats()
+    for key in row:
+        val = saved.get(key)
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val) and val >= 0:
+            row[key] = val
+    return row
+
+
+def restore_keys(entries):
+    now = time.time()
+    return {tuple(key): expiry for key, expiry in entries
+            if isinstance(key, list) and len(key) in (2, 4)
+            and all(isinstance(v, (str, int)) or v is None for v in key)
+            and isinstance(expiry, (int, float)) and not isinstance(expiry, bool)
+            and math.isfinite(expiry) and expiry > now}
+
+
+def load_state(pairs, state):
+    global stats, archived_stats, budget, learned_envelopes, alerted_envelopes
+    if not isinstance(state, dict) or not isinstance(state.get("stats"), dict):
+        raise ValueError("Invalid learning snapshot")
+    if state.get("version", 1) != 1 or not isinstance(state.get("budget", {}), dict):
+        raise ValueError("Invalid learning snapshot version or budget")
+    saved = state["stats"]
+    if any(not isinstance(row, dict) for row in saved.values()):
+        raise ValueError("Invalid streamer row")
+    stats = {name: clean_row(saved.get(name, {})) for name, _ in pairs}
+    archived_stats = {name: clean_row(row) for name, row in saved.items() if name not in stats}
+    b = state.get("budget", {})
+    budget = {"day": day_key(), "rooms": [], "attempts": 0}
+    if b.get("day") == day_key():
+        if not isinstance(b.get("rooms"), list) or not isinstance(b.get("attempts"), int):
+            raise ValueError("Invalid daily budget")
+        budget = {"day": b["day"], "rooms": list(dict.fromkeys(str(v) for v in b["rooms"])),
+                  "attempts": max(0, b["attempts"])}
+    learned_envelopes = restore_keys(state.get("learned_envelopes", []))
+    alerted_envelopes = restore_keys(state.get("alerted_envelopes", []))
+    seed_order.clear()
+    seed_bonus.clear()
     for i, (name, group) in enumerate(pairs):
         seed_order[name] = i
         seed_bonus[name] = 12 if group.startswith("Confirmed") else 6 if group.startswith("Recent") else 3 if group.startswith("Observed") else 0
 
 
-def reserve_room(room_id):
-    # Local guardrails, not a substitute for Euler's authoritative limits.
+def snapshot():
+    now = time.time()
+    for entries in (learned_envelopes, alerted_envelopes):
+        for key, expiry in list(entries.items()):
+            if expiry <= now:
+                del entries[key]
+    # Include elapsed time from currently open sessions in each snapshot.
+    # Do not mutate the running stats here; watch() records final time once.
+    rows = {name: dict(row) for name, row in {**archived_stats, **stats}.items()}
+    tick = time.monotonic()
+    for name, begin in active_live_started.items():
+        if name in rows:
+            rows[name]["live_seconds"] += max(0, tick - begin)
+    return json.dumps({
+        "version": 1, "saved_at": now,
+        "stats": rows, "budget": budget,
+        "learned_envelopes": list(learned_envelopes.items()),
+        "alerted_envelopes": list(alerted_envelopes.items()),
+    }, separators=(",", ":"), allow_nan=False)
+
+
+async def save_state(reason="checkpoint"):
+    global storage_ready, has_lease, last_storage_log
+    async with storage_lock:
+        if not has_lease:
+            return False
+        try:
+            result = await redis_call(["EVAL", SAVE_SCRIPT, 2, WRITER_KEY, STATE_KEY,
+                                       WRITER_ID, WRITER_TTL, snapshot()])
+            if result == 0:
+                has_lease = False
+                storage_ready = False
+                print("STORAGE_LEASE_LOST; stopping this instance", flush=True)
+                stop_event.set()
+                return False
+            if result != 1:
+                raise RuntimeError("Unexpected Redis save result")
+            storage_ready = True
+            now = time.monotonic()
+            if reason in ("startup", "box", "shutdown") or now - last_storage_log >= 300:
+                print("STORAGE_SAVED", reason, "streamers", len(stats) + len(archived_stats),
+                      "learned_boxes", sum(row["boxes"] for row in (*stats.values(), *archived_stats.values())),
+                      flush=True)
+                last_storage_log = now
+            return True
+        except Exception as exc:
+            storage_ready = False
+            # Never log URLs, request headers, or exception details containing secrets.
+            print("STORAGE_ERROR", storage_error_label(exc), "new connections paused", flush=True)
+            return False
+
+
+async def release_storage():
+    global has_lease, storage_ready
+    async with storage_lock:
+        if has_lease:
+            try:
+                await redis_call(["EVAL", RELEASE_SCRIPT, 1, WRITER_KEY, WRITER_ID])
+            except Exception as exc:
+                print("STORAGE_RELEASE_ERROR", type(exc).__name__, flush=True)
+        has_lease = storage_ready = False
+
+
+async def start_storage(pairs):
+    global has_lease
+    if not REDIS_URL.startswith("https://") or not REDIS_TOKEN:
+        print("STORAGE_CONFIG_MISSING: configure UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN", flush=True)
+        return False
+    while not stop_event.is_set():
+        try:
+            result = await redis_call(["EVAL", ACQUIRE_SCRIPT, 2, WRITER_KEY, STATE_KEY,
+                                       WRITER_ID, WRITER_TTL])
+            if not isinstance(result, list) or len(result) != 2:
+                raise RuntimeError("Unexpected Redis acquire result")
+            if result[0] == 0:
+                print("STORAGE_WAITING_FOR_WRITER", flush=True)
+            elif result[0] == 1:
+                has_lease = True
+                raw = result[1]
+                if raw != "":
+                    try:
+                        load_state(pairs, json.loads(raw))
+                    except (ValueError, TypeError, AttributeError, OverflowError):
+                        print("STORAGE_INVALID_SNAPSHOT; refusing to overwrite", flush=True)
+                        await release_storage()
+                        return False
+                    print("LEARNING_REMOTE_RESTORED", "streamers", len(stats) + len(archived_stats),
+                          "learned_boxes", sum(row["boxes"] for row in (*stats.values(), *archived_stats.values())),
+                          flush=True)
+                else:
+                    # Migrate a readable legacy local file only when the remote key is empty.
+                    try:
+                        load_state(pairs, json.loads(STATE_PATH.read_text(encoding="utf-8")))
+                        print("LEARNING_LOCAL_MIGRATED", flush=True)
+                    except (OSError, ValueError, TypeError, AttributeError, OverflowError):
+                        load_state(pairs, {"stats": {}, "budget": {}})
+                        print("LEARNING_REMOTE_EMPTY", flush=True)
+                while not stop_event.is_set():
+                    if await save_state("startup"):
+                        print("STORAGE_CONNECTED", flush=True)
+                        return True
+                    await asyncio.sleep(10)
+                return False
+            else:
+                raise RuntimeError("Unexpected Redis acquire status")
+        except Exception as exc:
+            print("STORAGE_ERROR", storage_error_label(exc), "waiting to restore", flush=True)
+        await asyncio.sleep(10)
+    return False
+
+
+async def storage_checkpoint():
+    while not stop_event.is_set():
+        await asyncio.sleep(CHECKPOINT_SECONDS)
+        await save_state()
+
+
+async def reserve_room(room_id):
+    # Persist local guardrails before using the signing API.
+    if not storage_ready or stop_event.is_set():
+        return False
     if budget["day"] != day_key():
         budget.update(day=day_key(), rooms=[], attempts=0)
     room = str(room_id)
@@ -100,8 +287,7 @@ def reserve_room(room_id):
             return False
         budget["rooms"].append(room)
     budget["attempts"] += 1
-    save_state()
-    return True
+    return await save_state("budget")
 
 
 def score(username, now=None):
@@ -152,7 +338,6 @@ def learn_box(username, key, amount, unpack_at, passed, now):
     row["big"] += int(amount >= 200)
     row["worth"] += int(passed)
     row["last_box"] = now
-    save_state()
     return True
 
 
@@ -168,7 +353,7 @@ def ranking_report():
         r = stats[name]
         lines.append(f"@{name}: {r['worth']} worth / {r['big']} big / "
                      f"{r['boxes']} boxes, max {r['largest']}, avg {r['total'] / r['boxes']:.0f}")
-    return "\n".join(lines) or "No box history in this run yet."
+    return "\n".join(lines) or "No saved box history yet."
 
 
 
@@ -176,7 +361,7 @@ class H(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
         self.end_headers()
-        self.wfile.write(f"connected={len(connected)} boxes={boxes}".encode())
+        self.wfile.write(f"connected={len(connected)} boxes={boxes} storage={'ready' if storage_ready else 'waiting'}".encode())
 
     def log_message(self, *a):
         pass
@@ -256,6 +441,7 @@ async def watch(username, country):
         nonlocal live_started, retry
         if live_started is None:
             live_started = time.monotonic()
+            active_live_started[username] = live_started
             stats[username]["sessions"] += 1
         retry = LIVE_COOLDOWN
         connected.add(username)
@@ -290,6 +476,8 @@ async def watch(username, country):
     @client.on(EnvelopeEvent)
     async def on_box(event):
         global boxes, qualified, skipped
+        if stop_event.is_set():
+            return
         boxes += 1
         amount, people, unpack_at = envelope_details(event)
         current_viewers = viewers if time.monotonic() - viewer_time <= 120 else None
@@ -308,23 +496,38 @@ async def watch(username, country):
         passed, reason, remaining = worth_it(amount, people, current_viewers, unpack_at, display, now)
         envelope_id = getattr(data, "envelope_id", None)
         key = (username, str(envelope_id)) if envelope_id else (username, amount, people, unpack_at)
-        if display == "NEW":
-            if learn_box(username, key, amount, unpack_at, passed, now):
-                print("LEARNED", username, "score", round(score(username), 2), flush=True)
+        learned = display == "NEW" and learn_box(username, key, amount, unpack_at, passed, now)
+        if learned:
+            print("LEARNED", username, "score", round(score(username), 2), flush=True)
         if not passed:
             skipped += 1
             print("BOX_SKIPPED", username, reason, flush=True)
+            if learned:
+                await save_state("box")
             return
 
-        # Keep only still-active alert keys; use envelope ID when available.
-        for key, expiry in list(alerted_envelopes.items()):
+        # Do not shadow the current box key when removing expired alerts.
+        for old_key, expiry in list(alerted_envelopes.items()):
             if expiry <= now:
-                del alerted_envelopes[key]
+                del alerted_envelopes[old_key]
         if key in alerted_envelopes:
             skipped += 1
             print("BOX_SKIPPED", username, "duplicate", flush=True)
+            if learned:
+                await save_state("box")
             return
         alerted_envelopes[key] = unpack_at
+        # Persist deduplication before sending, including across a redeploy.
+        if not await save_state("box") or stop_event.is_set():
+            alerted_envelopes.pop(key, None)
+            skipped += 1
+            print("BOX_SKIPPED", username, "storage_unavailable", flush=True)
+            return
+        remaining = int(unpack_at - time.time())
+        if remaining < 45:
+            skipped += 1
+            print("BOX_SKIPPED", username, "countdown_below_45_after_save", flush=True)
+            return
         qualified += 1
         print("WORTH_IT", username, "seconds", remaining, flush=True)
         sent = await send(
@@ -333,12 +536,13 @@ async def watch(username, country):
             f"Viewers: {current_viewers}\n"
             f"Reported winner slots: {people}\n"
             f"Amount per viewer: {amount / current_viewers:.2f}\n"
-            f"Time remaining at detection: {remaining}s\n"
+            f"Time remaining before alert: {remaining}s\n"
             f"Open LIVE to confirm reward and eligibility.\n"
             f"https://www.tiktok.com/@{username}/live"
         )
         if not sent:
             alerted_envelopes.pop(key, None)
+            await save_state("box")
 
     try:
         if time.time() < sign_pause_until:
@@ -354,7 +558,7 @@ async def watch(username, country):
         if not room_id or not await client.web.fetch_is_live(room_id=int(room_id)):
             print("OFFLINE", username, flush=True)
             return retry
-        if time.time() < sign_pause_until or not reserve_room(room_id):
+        if time.time() < sign_pause_until or not await reserve_room(room_id):
             print("BUDGET_PAUSED", username, flush=True)
             return retry
         # The library still performs its normal live check when connecting.
@@ -371,6 +575,7 @@ async def watch(username, country):
             print("SIGNING_PAUSED", flush=True)
     finally:
         connected.discard(username)
+        active_live_started.pop(username, None)
         if live_started is not None:
             stats[username]["live_seconds"] += max(0, time.monotonic() - live_started)
         try:
@@ -383,14 +588,16 @@ async def watch(username, country):
             print("CLEANUP_ERROR", username, type(exc).__name__, flush=True)
         del client
         gc.collect()
-        save_state()
     return retry
 
 
 async def worker(pairs, slot):
     await asyncio.sleep(slot * 10)
     explore = slot >= WORKERS - EXPLORE_WORKERS
-    while True:
+    while not stop_event.is_set():
+        if not storage_ready:
+            await asyncio.sleep(10)
+            continue
         pair = choose_next(pairs, explore)
         if pair is None:
             await asyncio.sleep(10)
@@ -412,11 +619,10 @@ async def worker(pairs, slot):
 async def heartbeat():
     while True:
         await asyncio.sleep(1800)
-        save_state()
         print("RANKING", ranking_report().replace("\n", " | "), flush=True)
         await send(
             f"Coin Finder alive\nConnected lives: {len(connected)}\n"
-            f"Envelope events: {boxes}\nQualified: {qualified}\nSkipped: {skipped}\nUptime: {int((time.time() - started) // 60)} min\n\nTop learning ranks:\n{ranking_report()}"
+            f"Envelope events: {boxes}\nQualified: {qualified}\nSkipped: {skipped}\nStorage: {'connected' if storage_ready else 'waiting'}\nUptime: {int((time.time() - started) // 60)} min\n\nTop learning ranks:\n{ranking_report()}"
         )
 
 
@@ -432,10 +638,34 @@ async def main():
         for group, users in groups:
             if users:
                 pairs.append((users.pop(0), group))
-    load_state(pairs)
-    await send(f"Coin Finder V4 started\nMonitoring {len(pairs)} streamers\nSMART LEARNING MODE: 7 ranked + 3 exploration slots\nWORTH IT filtering active")
+    global storage_client
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            loop.add_signal_handler(sig, stop_event.set)
+        except NotImplementedError:
+            pass
+    async with httpx.AsyncClient(timeout=8) as storage_client:
+        tasks = []
+        initialized = False
+        try:
+            initialized = await start_storage(pairs)
+            if not initialized:
+                # Stay visible in Render without signing rooms or overwriting history.
+                await stop_event.wait()
+                return
+            await send(f"Coin Finder V5 started\nMonitoring {len(pairs)} streamers\nSMART LEARNING MODE: 7 ranked + 3 exploration slots\nWORTH IT filtering active\nPersistent storage: connected")
+            tasks = [asyncio.create_task(storage_checkpoint()), asyncio.create_task(heartbeat()),
+                     *[asyncio.create_task(worker(pairs, slot)) for slot in range(WORKERS)]]
+            await stop_event.wait()
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            if initialized and has_lease:
+                await save_state("shutdown")
+            await release_storage()
 
-    await asyncio.gather(heartbeat(), *[worker(pairs, slot) for slot in range(WORKERS)])
 
 
 if __name__ == "__main__":
